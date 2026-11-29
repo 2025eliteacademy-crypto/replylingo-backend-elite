@@ -64,7 +64,7 @@ function limitEnvelope(samples, sampleRate, ceiling) {
  * tops out at +16dB and still clips hard once peaks hit full scale — this
  * step is what actually gets it louder without the harshness.
  */
-export function maximizeLoudnessToMp3(wavBuffer) {
+export function maximizeLoudnessToMp3(wavBuffer, { kbps = 128 } = {}) {
   const dataView = new DataView(wavBuffer.buffer, wavBuffer.byteOffset, wavBuffer.byteLength);
   const header = WavHeader.readHeader(dataView);
 
@@ -101,7 +101,9 @@ export function maximizeLoudnessToMp3(wavBuffer) {
 
   // 4. Encode back to MP3 (mono — Chirp3-HD/Wavenet/Standard voices are all
   // single-channel).
-  const encoder = new Mp3Encoder(header.channels || 1, header.sampleRate, 128);
+  // 128 kbps by default; the on-demand "Listen" voice uses a lower bitrate
+  // (speech stays clear) so long translations fit in one response.
+  const encoder = new Mp3Encoder(header.channels || 1, header.sampleRate, kbps);
   const chunkSize = 1152;
   const mp3Chunks = [];
   for (let i = 0; i < processed.length; i += chunkSize) {

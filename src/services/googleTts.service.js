@@ -10,7 +10,7 @@ import { withAiLog } from "./aiCallLogger.js";
  * @param {string} [voiceId] - app-level voice id ("female_1".."female_4" | "male_1".."male_4"),
  *   NOT a raw Google voice name.
  */
-export const generateSpeech = async (text, targetLanguageCode, targetLanguageName, voiceId) => {
+export const generateSpeech = async (text, targetLanguageCode, targetLanguageName, voiceId, { kbps } = {}) => {
   const resolved = resolveVoice(targetLanguageCode, targetLanguageName, voiceId);
 
   if (resolved.provider !== "google") {
@@ -33,7 +33,7 @@ export const generateSpeech = async (text, targetLanguageCode, targetLanguageNam
     }));
 
     const wavBuffer = Buffer.from(response.audioContent);
-    return maximizeLoudnessToMp3(wavBuffer);
+    return maximizeLoudnessToMp3(wavBuffer, kbps ? { kbps } : undefined);
   } catch (error) {
     console.error("Google TTS Error:", error.message);
     throw new Error("Failed to generate speech.");

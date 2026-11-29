@@ -20,7 +20,8 @@ export const generateTranslatedSpeech = async (
   text,
   targetLanguageCode,
   targetLanguageName,
-  voiceId
+  voiceId,
+  options = {}
 ) => {
   const resolved = resolveVoice(targetLanguageCode, targetLanguageName, voiceId);
 
@@ -47,7 +48,7 @@ export const generateTranslatedSpeech = async (
   // Each attempt is logged separately in AiCallLog, so failures stay visible.
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     try {
-      return await generateSpeechGoogle(text, targetLanguageCode, targetLanguageName, voiceId);
+      return await generateSpeechGoogle(text, targetLanguageCode, targetLanguageName, voiceId, options);
     } catch (error) {
       console.error(`Google TTS attempt ${attempt}/2 failed:`, error.message);
       if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 400));

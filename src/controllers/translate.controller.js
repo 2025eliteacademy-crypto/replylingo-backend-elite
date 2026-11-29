@@ -1,16 +1,24 @@
-import { transcribeAudio } from "../services/whisper.service.js";
+import { transcribeAudio, WHISPER_MAX_BYTES } from "../services/whisper.service.js";
+import {
+  isR2Configured,
+  newUploadKey,
+  ownsKey,
+  createUploadUrl,
+  downloadUpload,
+  deleteUpload,
+} from "../services/r2.service.js";
 import {
   detectLanguage,
   translateText,
 } from "../services/openai.service.js";
 import { generateTranslatedSpeech } from "../services/tts.service.js";
+import { generateLongSpeech } from "../services/longSpeech.service.js";
 import { getBrandingOutroBuffer } from "../services/brandingOutro.service.js";
 import User from "../models/User.js";
 import DeviceUsage from "../models/DeviceUsage.js";
 import { DEFAULT_VOICE_ID, hasVoice } from "../config/voiceCatalog.js";
 import { shouldSkipCharge } from "../utils/chargePolicy.js";
 import { parseBuffer } from "music-metadata";
-import { trimAudioBuffer } from "../services/audioTrim.service.js";
 import TranslateCharge from "../models/TranslateCharge.js";
 import { getIdempotencyKey } from "../utils/idempotency.js";
 import {
@@ -23,11 +31,11 @@ const MAX_TEXT_CHARS = 2000;
 // Dictation clips are short; this also keeps us under Vercel's 4.5MB body cap.
 const MAX_DICTATION_BYTES = 4 * 1024 * 1024;
 
-// Was capped at 60s, but "Audio too long" turned out to be the single
-// largest translation-failure category in production (38.5% of failures) —
-// real WhatsApp voice notes routinely run past a minute. Restored to the
-// original 3-minute cap; same limit for free and premium.
-const MAX_AUDIO_SECONDS = 180;
+// Voice notes up to 15 minutes (was 3: "Audio too long" was a top failure
+// reason). Longer ones, or files over Whisper's 25MB, are rejected with
+// AUDIO_TOO_LONG - never cut. Big files reach us through R2 (see
+// r2.service.js), not through Vercel's 4.5MB request limit.
+const MAX_AUDIO_SECONDS = 15 * 60;
 
 // Directional per-call AI cost estimate (Whisper transcription + GPT
 // translation + Google Cloud TTS combined), from the earlier business
@@ -38,67 +46,121 @@ const MAX_AUDIO_SECONDS = 180;
 // Google Cloud TTS per-character rate).
 const ESTIMATED_COST_PER_CALL_USD = 0.04;
 
+/* ------------------------------------------------------------------ */
+/*  POST /api/translate/upload-url                                      */
+/*  For voice notes too big to send through Vercel (4.5MB request cap):  */
+/*  returns a short-lived signed URL; the app PUTs the file straight to  */
+/*  the private R2 bucket, then calls /message with { audioKey }.        */
+/* ------------------------------------------------------------------ */
+export const createAudioUploadUrl = async (req, res) => {
+  if (!isR2Configured()) {
+    return res.status(503).json({
+      success: false,
+      message: "Large uploads are not available right now.",
+      errorCode: "STORAGE_UNAVAILABLE",
+    });
+  }
+  const size = Number(req.body?.size || 0);
+  if (size > WHISPER_MAX_BYTES * 4) {
+    // Even a trimmable format can't be cut down from this; don't take it.
+    return res.status(413).json({
+      success: false,
+      message: "Audio file is too large.",
+      errorCode: "AUDIO_TOO_LONG",
+    });
+  }
+  const key = newUploadKey(req.user.uid, req.body?.ext);
+  const { url, expiresIn } = createUploadUrl(key);
+  return res.json({ success: true, key, uploadUrl: url, expiresIn });
+};
+
+/* ------------------------------------------------------------------ */
+/*  POST /api/translate/message                                         */
+/*  Audio arrives either as the multipart "audio" file (small notes) or  */
+/*  as `audioKey` of a file the app already put in R2 (big notes). An    */
+/*  R2 file is deleted as soon as this request ends, success or not.     */
+/* ------------------------------------------------------------------ */
 export const translateMessage = async (req, res) => {
+  const audioKey =
+    !req.file && typeof req.body?.audioKey === "string" ? req.body.audioKey.trim() : null;
+
+  if (audioKey) {
+    if (!isR2Configured() || !ownsKey(req.user.uid, audioKey)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid audio reference.",
+        errorCode: "INVALID_AUDIO_KEY",
+      });
+    }
+    try {
+      const buffer = await downloadUpload(audioKey, { maxBytes: WHISPER_MAX_BYTES * 4 });
+      req.audioInput = { buffer, name: audioKey, mimetype: null };
+    } catch (error) {
+      await deleteUpload(audioKey);
+      const status =
+        error.errorCode === "AUDIO_NOT_FOUND" ? 404 : error.errorCode === "AUDIO_TOO_LONG" ? 413 : 502;
+      return res.status(status).json({
+        success: false,
+        message: error.message || "Could not read the uploaded audio.",
+        errorCode: error.errorCode || "STORAGE_ERROR",
+      });
+    }
+  } else if (req.file) {
+    req.audioInput = {
+      buffer: req.file.buffer,
+      name: req.file.originalname,
+      mimetype: req.file.mimetype,
+    };
+  }
+
   try {
-    if (!req.file) {
+    return await translateAudioInput(req, res);
+  } finally {
+    // The user's private audio never stays in storage after processing.
+    if (audioKey) await deleteUpload(audioKey);
+  }
+};
+
+const translateAudioInput = async (req, res) => {
+  try {
+    if (!req.audioInput?.buffer?.length) {
       return res.status(400).json({
         success: false,
         message: "Audio file is required.",
       });
     }
 
-    // Reject oversized audio BEFORE calling Whisper/ElevenLabs (cost control)
     let durationSeconds = 0;
-    let audioBuffer = req.file.buffer;
-    let trimmedToSeconds = null;
+    let audioBuffer = req.audioInput.buffer;
+    const trimmedToSeconds = null; // notes are never cut any more
     try {
       const metadata = await parseBuffer(
-        req.file.buffer,
-        req.file.mimetype,
+        audioBuffer,
+        req.audioInput.mimetype || undefined,
         { duration: true }
       );
       durationSeconds = metadata?.format?.duration ?? 0;
-
-      console.log("Audio duration (s):", durationSeconds);
-
-      if (durationSeconds > MAX_AUDIO_SECONDS) {
-        // Translate the first MAX_AUDIO_SECONDS instead of failing. Only
-        // formats that can be cut without re-encoding are supported (see
-        // audioTrim.service.js); anything else keeps the old rejection.
-        const trim = trimAudioBuffer(req.file.buffer, {
-          maxSeconds: MAX_AUDIO_SECONDS,
-          durationSeconds,
-        });
-        if (!trim) {
-          return res.status(413).json({
-            success: false,
-            message: "Audio is too long. Please keep messages under 3 minutes.",
-            errorCode: "AUDIO_TOO_LONG",
-          });
-        }
-        console.log(`Trimmed ${trim.format} audio ${durationSeconds}s -> ${trim.seconds}s`);
-        audioBuffer = trim.buffer;
-        trimmedToSeconds = Math.floor(trim.seconds);
-        durationSeconds = trim.seconds;
-      }
+      console.log("Audio duration (s):", durationSeconds, "| bytes:", audioBuffer.length);
     } catch (durationError) {
-      // If we genuinely can't read duration, log it but don't hard-fail the
-      // request — fall back to a file-size sanity check instead.
+      // Unknown duration is fine: nothing is rejected by duration any more.
       console.error("Could not read audio duration:", durationError.message);
+    }
 
-      const MAX_BYTES = 8 * 1024 * 1024; // ~8MB safety net
-      if (req.file.buffer.length > MAX_BYTES) {
-        return res.status(413).json({
-          success: false,
-          message: "Audio file is too large.",
-        });
-      }
+    // Over 15 minutes, or over Whisper's 25MB per-file limit: rejected
+    // before any AI call (cost control). Never cut.
+    if (durationSeconds > MAX_AUDIO_SECONDS || audioBuffer.length > WHISPER_MAX_BYTES) {
+      return res.status(413).json({
+        success: false,
+        message: "Audio is too long. Please keep voice messages under 15 minutes.",
+        errorCode: "AUDIO_TOO_LONG",
+        maxSeconds: MAX_AUDIO_SECONDS,
+      });
     }
 
     // 1. Speech -> Text
     let transcript;
     try {
-      transcript = await transcribeAudio(audioBuffer);
+      transcript = await transcribeAudio(audioBuffer, req.audioInput.name);
     } catch (err) {
       err.errorCode = err.errorCode || "WHISPER_ERROR";
       throw err;
@@ -140,17 +202,29 @@ export const translateMessage = async (req, res) => {
     // failure) when voice can't be produced: the transcript + translation are
     // still returned below as a text-only result. The try/catch only guards
     // against unexpected bugs, which degrade the same way.
+    const isReply = req.body.isReply === "true" || req.body.isReply === true;
+    // New app versions send voiceOnDemand for the inbound (listen-only)
+    // translation: no voice is made now; the "Listen" button calls
+    // /api/translate/speak only if the user taps it (saves TTS cost). Replies
+    // always get their voice right away. Old app versions don't send the
+    // flag and keep getting audio exactly as before.
+    const voiceOnDemand =
+      !isReply && (req.body.voiceOnDemand === "true" || req.body.voiceOnDemand === true);
+    const languageHasVoice = hasVoice(targetLanguageCode, targetLanguage);
+
     let speechBuffer = null;
-    try {
-      speechBuffer = await generateTranslatedSpeech(
-        translatedText,
-        targetLanguageCode,
-        targetLanguage,
-        voiceId
-      );
-    } catch (err) {
-      console.error("Unexpected TTS error, degrading to text-only:", err.message);
-      speechBuffer = null;
+    if (!voiceOnDemand) {
+      try {
+        speechBuffer = await generateTranslatedSpeech(
+          translatedText,
+          targetLanguageCode,
+          targetLanguage,
+          voiceId
+        );
+      } catch (err) {
+        console.error("Unexpected TTS error, degrading to text-only:", err.message);
+        speechBuffer = null;
+      }
     }
 
     // Spoken branding tag: appended only to the audio that's actually
@@ -160,7 +234,6 @@ export const translateMessage = async (req, res) => {
     // and Pro users' audio is never touched. The original `speechBuffer`
     // is left untouched either way; a *new* buffer is built when branding
     // applies, matching the "never modify in place" requirement.
-    const isReply = req.body.isReply === "true" || req.body.isReply === true;
     let finalAudioBuffer = speechBuffer;
     let branded = false;
 
@@ -188,7 +261,7 @@ export const translateMessage = async (req, res) => {
       const skipCharge = shouldSkipCharge({
         isReply,
         hasAudio: Boolean(finalAudioBuffer),
-        languageHasVoice: hasVoice(targetLanguageCode, targetLanguage),
+        languageHasVoice,
       });
 
       // At most ONE charge per user action: the app re-sends the same
@@ -272,7 +345,9 @@ export const translateMessage = async (req, res) => {
       detectedLanguage,
       translatedText,
       audio: finalAudioBuffer ? finalAudioBuffer.toString("base64") : null,
-      audioAvailable: Boolean(finalAudioBuffer),
+      // With voiceOnDemand: "voice can be made on tap" (the language has one).
+      audioAvailable: voiceOnDemand ? languageHasVoice : Boolean(finalAudioBuffer),
+      voiceOnDemand,
       branded,
       remainingFreeTranslations,
       // Set only when a too-long note was cut: seconds that were translated.
@@ -289,6 +364,57 @@ export const translateMessage = async (req, res) => {
     });
   }
 };
+/* ------------------------------------------------------------------ */
+/*  POST /api/translate/speak                                           */
+/*  The "Listen" button: voice for an already-translated text, made only */
+/*  when the user taps it. No credit: the translation was already paid.  */
+/*  Body: { text, targetLanguage, targetLanguageCode }                   */
+/* ------------------------------------------------------------------ */
+const MAX_SPEAK_CHARS = 20000;
+// Vercel caps a response at 4.5MB; base64 adds a third.
+const MAX_SPEAK_AUDIO_BYTES = Math.floor(3.2 * 1024 * 1024);
+
+export const speakTranslation = async (req, res) => {
+  const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
+  const targetLanguage = req.body?.targetLanguage || "English";
+  const targetLanguageCode = req.body?.targetLanguageCode || null;
+
+  if (!text) {
+    return res.status(400).json({ success: false, message: "Text is required.", errorCode: "TEXT_REQUIRED" });
+  }
+  if (text.length > MAX_SPEAK_CHARS) {
+    return res.status(413).json({ success: false, message: "Text is too long to voice.", errorCode: "VOICE_TOO_LONG" });
+  }
+  if (!hasVoice(targetLanguageCode, targetLanguage)) {
+    return res.json({ success: true, audio: null, audioAvailable: false });
+  }
+
+  let voiceId = DEFAULT_VOICE_ID;
+  try {
+    const user = await User.findOne({ uid: req.user.uid }).select("voiceId");
+    if (user?.voiceId) voiceId = user.voiceId;
+  } catch (lookupError) {
+    console.error("Voice preference lookup failed, using default:", lookupError.message);
+  }
+
+  try {
+    const audio = await generateLongSpeech(text, targetLanguageCode, targetLanguage, voiceId);
+    if (!audio) {
+      return res.json({ success: true, audio: null, audioAvailable: false });
+    }
+    if (audio.length > MAX_SPEAK_AUDIO_BYTES) {
+      return res.status(413).json({ success: false, message: "Text is too long to voice.", errorCode: "VOICE_TOO_LONG" });
+    }
+    return res.json({ success: true, audio: audio.toString("base64"), audioAvailable: true });
+  } catch (error) {
+    if (error.errorCode === "VOICE_TOO_LONG") {
+      return res.status(413).json({ success: false, message: error.message, errorCode: "VOICE_TOO_LONG" });
+    }
+    console.error("Speak failed:", error);
+    return res.status(500).json({ success: false, message: "Could not make the voice.", errorCode: "TTS_ERROR" });
+  }
+};
+
 /* ------------------------------------------------------------------ */
 /*  Text translation (Text tab, text replies, dictation)                */
 /*  POST /api/translate/text                                            */
@@ -351,7 +477,7 @@ export const translateTextMessage = async (req, res) => {
     let sourceText = rawText;
     if (hasAudio) {
       try {
-        sourceText = (await transcribeAudio(req.file.buffer)) || "";
+        sourceText = (await transcribeAudio(req.file.buffer, req.file.originalname)) || "";
       } catch (err) {
         err.errorCode = err.errorCode || "WHISPER_ERROR";
         throw err;
