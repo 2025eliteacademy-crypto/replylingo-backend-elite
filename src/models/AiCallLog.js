@@ -7,7 +7,7 @@ const aiCallLogSchema = new mongoose.Schema(
   {
     provider: {
       type: String,
-      enum: ["whisper", "openai", "google_tts", "elevenlabs"],
+      enum: ["whisper", "groq", "openai", "google_tts", "elevenlabs"],
       required: true,
     },
     operation: { type: String, default: null }, // transcribe | detect_language | translate | speech

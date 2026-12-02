@@ -1130,7 +1130,7 @@ const getUserJourney = async (req, res) => {
   }
 };
 
-const AI_PROVIDERS = ["whisper", "openai", "google_tts", "elevenlabs"];
+const AI_PROVIDERS = ["whisper", "groq", "openai", "google_tts", "elevenlabs"];
 
 function isValidTimezone(tz) {
   if (typeof tz !== "string") return false;
